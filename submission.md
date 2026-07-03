@@ -112,6 +112,19 @@ Issue #3 ("the same song shows up twice in search") points at the `outerjoin(son
 
 ---
 
+## Regression Tests
+
+I added two new test files covering the two fixed bugs that had no existing coverage. Each was confirmed to **pass against the fixed code and fail against the buggy code** (I verified the "fail" direction by temporarily reintroducing each bug and re-running — the buggy runs produced `2 failed`, the fixed runs `17 passed`).
+
+- **`tests/test_feed.py` → `test_listening_now_excludes_stale_friend` (Issue #2).** Seeds a user with two friends: one who listened 5 minutes ago and one who listened 3 hours ago, then asserts the 3-hour-old friend does **not** appear in `get_friends_listening_now`. Against the buggy `RECENT_THRESHOLD = timedelta(hours=24)`, the 3-hour-old event still falls inside the window, so the stale friend is returned and the assertion fails. The companion `test_listening_now_includes_recent_friend` pins the other side of the boundary (the 5-minute-old friend must still appear), so a "fix" that simply hid everyone can't pass.
+- **`tests/test_notifications.py` → `test_rating_notifies_sharer` (Issue #4).** A `rater` rates a song shared by a different `sharer`; the test asserts the sharer ends up with exactly one `song_rated` notification. Against the buggy `rate_song` (which saved the rating but never called `create_notification`), the sharer has zero notifications and the assertion `len(notifs) == 1` fails. `test_rating_own_song_does_not_notify` guards the inverse — a self-rating must produce no notification — so the fix can't over-notify.
+
+The starter repo also already contained two tests that encode the correct behavior for the other two fixed bugs and would likewise have failed against the original buggy code: `tests/test_streaks.py::test_streak_increments_on_sunday` (expects a Sat→Sun listen to increment, which the `weekday() != 6` guard broke) and `tests/test_playlists.py::test_playlist_returns_all_songs` (expects all 5 songs, which the `songs[:-1]` slice reduced to 4).
+
+Full suite: **17 passed** (13 original + 4 new).
+
+---
+
 ## Commit history
 
-Screenshot of `git log --oneline` on `bugfix/mixtape` — see `git-log.png` in the repo root (one `fix:` commit per bug).
+Screenshot of `git log --oneline` on `bugfix/mixtape` — see `git-log.png` in the repo root (one `fix:` commit per bug, plus a commit adding the regression tests).
