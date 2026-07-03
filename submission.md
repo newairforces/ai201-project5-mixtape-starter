@@ -1,6 +1,6 @@
 # Project 5: Mixtape Bug Hunt — Submission
 
-Bugs fixed: **#1 (streak resets), #4 (no rating notification), #5 (last playlist song missing)** — each in its own commit on the `bugfix/mixtape` branch.
+Bugs fixed: **#1 (streak resets), #2 (stale "listening now" feed), #4 (no rating notification), #5 (last playlist song missing)** — each in its own commit on the `bugfix/mixtape` branch.
 
 ---
 
@@ -8,7 +8,7 @@ Bugs fixed: **#1 (streak resets), #4 (no rating notification), #5 (last playlist
 
 Every diagnosis and fix in this submission was reproduced, verified, and signed off by me. I did the reproduction work by isolating each service function in a Python shell with controlled inputs (documented per bug below) and by running the existing `pytest` suite before and after every change. I used an AI coding assistant (Claude Code) in a supporting role — to speed up orientation and to sanity-check my reasoning — but it never decided a fix, and I confirmed everything it said against the actual code and running behavior. Concretely:
 
-- **My verification, in every case.** For each bug I formed a hypothesis by reading the call chain top-down, then confirmed it by running the code: Issue #1 by driving `update_listening_streak` with Saturday→Sunday datetimes and watching the streak reset to 1; Issue #4 by rating another user's song in a shell and checking the sharer's notifications didn't change; Issue #5 by comparing the raw `playlist_entries` count against the returned list length. Nothing was committed until I'd reproduced the bug and re-run it green after the fix.
+- **My verification, in every case.** For each bug I formed a hypothesis by reading the call chain top-down, then confirmed it by running the code: Issue #1 by driving `update_listening_streak` with Saturday→Sunday datetimes and watching the streak reset to 1; Issue #2 by listing kenji's friends' most-recent-event ages and seeing a 2-hour-old event surface in a "now" feed; Issue #4 by rating another user's song in a shell and checking the sharer's notifications didn't change; Issue #5 by comparing the raw `playlist_entries` count against the returned list length. Nothing was committed until I'd reproduced the bug and re-run it green after the fix.
 - **Where I overrode the AI — Issue #3.** The AI (and the seed-data comments) both claimed the `outerjoin` on `song_tags` in `search_service.py` returns duplicate songs. I didn't take that at face value — I tried to reproduce it and **couldn't**: SQLAlchemy's legacy `Query.all()` auto-uniquifies full-entity rows by primary key, so the join fan-out never reaches the output. I verified by querying a 3-tag song and confirming `search_songs` returned it exactly once, then chose a different third bug (#4) rather than "fixing" something I couldn't trigger.
 - **How I used the assistant.** I had it summarize each `services/` file so I could get oriented faster, then checked those summaries against the routes and services myself (confirming, e.g., that routes only parse/format while all logic lives in services). For Issue #1 I asked it to confirm what `datetime.weekday()` returns for Sunday, then verified that independently by running `datetime(2026,7,5).weekday()` (→ 6). It was a faster reference and a second opinion, not the source of the diagnosis.
 
@@ -25,30 +25,31 @@ Every diagnosis and fix in this submission was reproduced, verified, and signed 
 - **`models.py`** — Defines the data model. **5 entity models** — `User`, `Tag`, `Song`, `ListeningEvent`, `Rating`, `Playlist`, `Notification` — plus **3 association tables**:
   - `friendships` — symmetric many-to-many self-join on `User` (each friendship is inserted twice in the seed, once per direction).
   - `song_tags` — many-to-many `Song`↔`Tag`.
-  - `playlist_entries` — many-to-many `Playlist`↔`Song`, but with **extra columns**: `position` (explicit ordering — songs have a defined order, not just insertion order), `added_by`, and `added_at`. This is the key structural detail behind Issue #5.
+  - `playlist_entries` — many-to-many `Playlist`↔`Song`, but with **extra columns**: `position` (explicit ordering — songs have a defined order, not just insertion order), `added_by`, and `added_at`.
   - Notable: `Rating` has a `UniqueConstraint(user_id, song_id)` — a user has at most one rating per song, so rating is an upsert. There is no separate rating notification model; notifications are generic `Notification` rows keyed by `notification_type`.
 
 - **`routes/`** — Thin HTTP layer. Every route parses request input, delegates to exactly one service function, and formats the JSON response. `songs.py` (search, get, rate, listen), `playlists.py` (create, get, list songs, add song), `users.py` (profile, streak, notifications), `feed.py` (listening-now, activity).
 
 - **`services/`** — All business logic. `streak_service` (streak math), `feed_service` (listening-now + activity feeds), `search_service` (title/artist search), `notification_service` (create/retrieve notifications; also owns `add_to_playlist` and `rate_song`), `playlist_service` (playlist CRUD + ordered song retrieval).
 
-- **`seed_data.py`** — Drops and recreates all tables, then inserts 5 users, 13 songs (deliberately grouped into 0-tag, 1-tag, and 3+-tag sets), 3 playlists (7 songs each), recent + older listening events, per-user streaks, and one existing "song added to playlist" notification (so the correct notification pattern is visible when investigating Issue #4).
+- **`seed_data.py`** — Drops and recreates all tables, then inserts 5 users with bidirectional friendships, 13 songs (grouped into 0-tag, 1-tag, and 3+-tag sets), 3 playlists (7 songs each), a mix of recent and older listening events, per-user streaks, and one existing "song added to playlist" notification.
 
 - **`tests/`** — `test_streaks.py`, `test_search.py`, `test_playlists.py` (13 tests total).
 
 ### Pattern I noticed
 
-Strict **route → service** delegation. Routes never touch `db` directly (except `users.py` for a trivial `get`); they translate `ValueError` from services into `400`/`404` responses. All state changes and all `db.session.commit()` calls live in the service layer. `notification_service` is a slight outlier: it owns two "action" functions (`add_to_playlist`, `rate_song`) that are really *mutations with a notification side-effect*, which is exactly why a missing side-effect (Issue #4) hides there rather than in a route.
+Strict **route → service** delegation. Routes never touch `db` directly (except `users.py` for a trivial `get`); they translate `ValueError` from services into `400`/`404` responses. All state changes and all `db.session.commit()` calls live in the service layer. `notification_service` is a slight outlier: alongside pure notification CRUD (`create_notification`, `get_notifications`, `mark_as_read`) it also owns two "action" functions — `add_to_playlist` and `rate_song` — that are really *mutations paired with a notification side-effect* rather than simple queries.
 
-### Data flow — rating a song triggers a notification (the feature behind Issue #4)
+### Data flow — adding a friend's song to a playlist notifies the sharer
 
-1. `POST /songs/<song_id>/rate` with JSON `{user_id, score}` → `routes/songs.py::rate()`.
-2. The route validates presence of `user_id`/`score`, coerces `score` to `int`, and calls `notification_service.rate_song(user_id, song_id, score)`.
-3. `rate_song` validates the score range (1–5), loads the `Song` and rating `User`, then **upserts** a `Rating` (updates the existing row if the `(user_id, song_id)` unique constraint would otherwise collide, else inserts).
-4. *(After the fix)* if the rater is not the song's original sharer, it calls `create_notification(user_id=song.shared_by, type="song_rated", body=...)`, which inserts a `Notification` row and commits.
-5. The sharer later reads it via `GET /users/<id>/notifications` → `notification_service.get_notifications`.
+1. `POST /playlists/<playlist_id>/songs` with JSON `{song_id, added_by}` → `routes/playlists.py::add_song()`.
+2. The route checks `song_id`/`added_by` are present and calls `notification_service.add_to_playlist(playlist_id, song_id, added_by)`.
+3. `add_to_playlist` loads the `Song`, the adding `User`, and the `Playlist`, raising `ValueError` (→ `400`/`404`) if any is missing.
+4. It appends the song to `playlist.songs` (writing a `playlist_entries` row) and commits — but only if the song isn't already in the playlist.
+5. If the adder is **not** the song's original sharer (`song.shared_by != added_by_user_id`), it calls `create_notification(user_id=song.shared_by, type="song_added_to_playlist", body=...)`, inserting a `Notification` row.
+6. The sharer later reads it via `GET /users/<id>/notifications` → `notification_service.get_notifications`, ordered newest-first.
 
-The parallel flow for adding a song to a playlist (`add_to_playlist`) already did step 4 correctly — comparing the two functions is what made the missing call in `rate_song` obvious.
+This is the notification pattern the app follows throughout: an action function performs a mutation, then conditionally creates a `Notification` for the affected user — guarded so a user is never notified about their own action.
 
 ---
 
@@ -63,6 +64,16 @@ The parallel flow for adding a song to a playlist (`add_to_playlist`) already di
 **The root cause.** `datetime.weekday()` returns `6` for Sunday. The increment branch was guarded by `and today.weekday() != 6`, so **any streak update that lands on a Sunday — even a genuine consecutive-day listen — failed the `elif` and fell through to the `else: user.listening_streak = 1` reset.** Every user who listened on a Sunday had their streak wiped, regardless of whether they'd listened the day before. There is no product rule that streaks should reset on Sundays; the weekday clause was spurious.
 
 **My fix and side-effect check.** I removed the `and today.weekday() != 6` clause so the branch is simply `elif days_since_last == 1: user.listening_streak += 1`. To confirm I didn't break the other transitions, I re-ran all four branches in the shell: Sat→Sun = 6 (fixed), Sun→Mon = 6, a 2-day gap resets to 1, and a same-day repeat leaves the streak unchanged — all correct. `pytest tests/test_streaks.py` passes (13/13 across the suite).
+
+### Issue #2 — "Friends Listening Now" shows people from yesterday
+
+**How I reproduced it.** I picked a user whose friends had only *older* events. `kenji`'s friends are `nova` and `aaliya`; in the seed data `nova`'s most recent listening event is ~2 hours old and `aaliya`'s is ~34 hours old. I printed each friend's most-recent-event age, then called `get_friends_listening_now(kenji.id)` — it returned **`nova`**, despite `nova` not having listened for 2 hours. A "listening now" feed was surfacing someone who had stopped listening hours ago. For contrast I confirmed the genuinely-recent events in the seed (10–20 minutes old, belonging to `nova`'s friends `darius`/`simone`/`kenji`) are the only ones that should qualify as "now."
+
+**How I found the root cause.** Call chain: `GET /feed/<id>/listening-now` → `routes/feed.py::listening_now` → `feed_service.get_friends_listening_now`. The query filters `ListeningEvent.listened_at >= cutoff`, where `cutoff = datetime.now(timezone.utc) - RECENT_THRESHOLD`. The filter logic itself is correct, so I looked at the constant it depends on — the module-level `RECENT_THRESHOLD = timedelta(hours=24)` at the top of `feed_service.py`. That was the moment: a "now" feed built on a 24-hour cutoff will admit anyone who listened at any point in the last day.
+
+**The root cause.** `RECENT_THRESHOLD` was `timedelta(hours=24)`. "Friends Listening Now" is meant to show who is listening *at this moment*, but a 24-hour cutoff includes every event from the previous day. So a friend who listened once earlier — a few hours ago, or yesterday — still passes the `listened_at >= cutoff` filter and appears as if currently listening. The window was far too wide for a "now" feed; the correct behavior requires a window on the order of minutes, not a full day.
+
+**My fix and side-effect check.** I changed `RECENT_THRESHOLD` to `timedelta(minutes=30)`, matching the "within the past 30 minutes" definition the seed data documents for events that should appear. Boundary check on both sides: `kenji`'s feed is now correctly **empty** (`nova` @2h and `aaliya` @34h are both excluded), while `nova`'s feed still shows `darius`/`simone`/`kenji`, whose events are 10–20 minutes old. The specific code path I checked for collateral damage was the sibling `get_activity_feed`: it reuses the same friend-id lookup but is deliberately *not* recency-filtered (its docstring says it returns the most recent N events regardless of when they happened). I confirmed it never reads `RECENT_THRESHOLD`, so narrowing the threshold left the activity feed unchanged (still 8 events). Full `pytest` suite passes.
 
 ### Issue #4 — Notified when a friend added my song to a playlist, but not when they rated it
 
@@ -95,9 +106,9 @@ Side-effect checks: (1) rating another user's song now creates exactly one `song
 
 ---
 
-## Note on Issue #3 (attempted, not reproducible → replaced by #4)
+## Note on Issue #3 (attempted, not reproducible)
 
-Issue #3 ("the same song shows up twice in search") points at the `outerjoin(song_tags, ...)` in `search_service.py`, and the seed data comments claim multi-tag songs "expose" it. In a SQL sense the join *does* fan out one row per tag. However, I could not reproduce any duplicate in the actual output: `search_service.search_songs` builds its query with the legacy `db.session.query(Song)` interface, and `Query.all()` on a single mapped entity **auto-uniquifies rows by primary key**. I verified by searching for a 3-tag song ("Crown Heights Anthem") and for a broad substring ("a"); each song appeared exactly once. Per the milestone's guidance to switch bugs when one genuinely can't be reproduced, I fixed Issue #4 instead. (If a future refactor moved this query to the SQLAlchemy 2.0 `select()` style, which does *not* auto-uniquify, the fix would be to add `.distinct()` or drop the unused join — but that condition does not exist in the current code.)
+Issue #3 ("the same song shows up twice in search") points at the `outerjoin(song_tags, ...)` in `search_service.py`, and the seed data comments claim multi-tag songs "expose" it. In a SQL sense the join *does* fan out one row per tag. However, I could not reproduce any duplicate in the actual output: `search_service.search_songs` builds its query with the legacy `db.session.query(Song)` interface, and `Query.all()` on a single mapped entity **auto-uniquifies rows by primary key**. I verified by searching for a 3-tag song ("Crown Heights Anthem") and for a broad substring ("a"); each song appeared exactly once. Per the milestone's guidance to switch bugs when one genuinely can't be reproduced, I set this one aside and fixed four others (#1, #2, #4, #5). (If a future refactor moved this query to the SQLAlchemy 2.0 `select()` style, which does *not* auto-uniquify, the fix would be to add `.distinct()` or drop the unused join — but that condition does not exist in the current code.)
 
 ---
 
